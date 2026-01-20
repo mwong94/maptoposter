@@ -14,6 +14,11 @@ import argparse
 THEMES_DIR = "themes"
 FONTS_DIR = "fonts"
 POSTERS_DIR = "posters"
+CACHE_DIR = "cache"
+
+# Configure OSMnx caching
+ox.settings.use_cache = True
+ox.settings.cache_folder = CACHE_DIR
 
 def load_fonts():
     """
@@ -36,16 +41,22 @@ def load_fonts():
 
 FONTS = load_fonts()
 
-def generate_output_filename(city, theme_name):
+def generate_output_filename(city, theme_name, output_format='png', lat=None, lon=None):
     """
-    Generate unique output filename with city, theme, and datetime.
+    Generate unique output filename with city or coordinates, theme, and datetime.
     """
     if not os.path.exists(POSTERS_DIR):
         os.makedirs(POSTERS_DIR)
     
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    city_slug = city.lower().replace(' ', '_')
-    filename = f"{city_slug}_{theme_name}_{timestamp}.png"
+    if city:
+        name_slug = city.lower().replace(' ', '_')
+    elif lat is not None and lon is not None:
+        name_slug = f"coords_{lat:.4f}_{lon:.4f}"
+    else:
+        name_slug = "map"
+        
+    filename = f"{name_slug}_{theme_name}_{timestamp}.{output_format}"
     return os.path.join(POSTERS_DIR, filename)
 
 def get_available_themes():
@@ -213,21 +224,66 @@ def get_coordinates(city, country):
     else:
         raise ValueError(f"Could not find coordinates for {city}, {country}")
 
-def create_poster(city, country, point, dist, output_file):
-    print(f"\nGenerating map for {city}, {country}...")
+def create_poster(point, dist, output_file, city=None, country=None, detail_level='full', no_pois=False):
+    if city and country:
+        print(f"\nGenerating map for {city}, {country}...")
+    else:
+        print(f"\nGenerating map for coordinates {point}...")
     
     # Progress bar for data fetching
     with tqdm(total=3, desc="Fetching map data", unit="step", bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}') as pbar:
         # 1. Fetch Street Network
         pbar.set_description("Downloading street network")
         G = ox.graph_from_point(point, dist=dist, dist_type='bbox', network_type='all')
+        
+        # Apply detail leveling (simplification)
+        if detail_level != 'full':
+            pbar.set_description(f"Simplifying map (level: {detail_level})")
+            
+            # Define which road types to KEEP
+            if detail_level == 'low':
+                keep_types = [
+                    'motorway', 'motorway_link', 
+                    'trunk', 'trunk_link', 
+                    'primary', 'primary_link', 
+                    'secondary', 'secondary_link'
+                ]
+            elif detail_level == 'medium':
+                keep_types = [
+                    'motorway', 'motorway_link', 
+                    'trunk', 'trunk_link', 
+                    'primary', 'primary_link', 
+                    'secondary', 'secondary_link',
+                    'tertiary', 'tertiary_link'
+                ]
+            
+            # Filter the graph
+            # osmnx graphs have 'highway' and sometimes 'waterway' attribute on edges
+            edges_to_remove = []
+            for u, v, k, data in G.edges(keys=True, data=True):
+                # Preserve waterways regardless of detail level
+                if 'waterway' in data:
+                    continue
+                    
+                highway = data.get('highway', 'unclassified')
+                if isinstance(highway, list):
+                    highway = highway[0]
+                
+                if highway not in keep_types:
+                    edges_to_remove.append((u, v, k))
+            
+            G.remove_edges_from(edges_to_remove)
+            # Remove isolated nodes after filtering edges
+            isolated_nodes = [node for node, degree in G.degree() if degree == 0]
+            G.remove_nodes_from(isolated_nodes)
+            
         pbar.update(1)
         time.sleep(0.5)  # Rate limit between requests
         
-        # 2. Fetch Water Features
+        # 2. Fetch Water Features (including coastline)
         pbar.set_description("Downloading water features")
         try:
-            water = ox.features_from_point(point, tags={'natural': 'water', 'waterway': 'riverbank'}, dist=dist)
+            water = ox.features_from_point(point, tags={'natural': ['water', 'coastline'], 'waterway': 'riverbank'}, dist=dist)
         except:
             water = None
         pbar.update(1)
@@ -252,9 +308,25 @@ def create_poster(city, country, point, dist, output_file):
     # 3. Plot Layers
     # Layer 1: Polygons
     if water is not None and not water.empty:
-        water.plot(ax=ax, facecolor=THEME['water'], edgecolor='none', zorder=1)
+        # Filter out point features (POI dots) if requested
+        if no_pois:
+            water = water[~water.geometry.type.isin(['Point', 'MultiPoint'])]
+        if not water.empty:
+            # Separate polygons (blocks of water) from lines (coastlines)
+            polygons = water[water.geometry.type.isin(['Polygon', 'MultiPolygon'])]
+            lines = water[water.geometry.type.isin(['LineString', 'MultiLineString'])]
+            
+            if not polygons.empty:
+                polygons.plot(ax=ax, facecolor=THEME['water'], edgecolor='none', zorder=1)
+            if not lines.empty:
+                lines.plot(ax=ax, color=THEME['water'], linewidth=1, zorder=1)
+            
     if parks is not None and not parks.empty:
-        parks.plot(ax=ax, facecolor=THEME['parks'], edgecolor='none', zorder=2)
+        # Filter out point features (POI dots) if requested
+        if no_pois:
+            parks = parks[~parks.geometry.type.isin(['Point', 'MultiPoint'])]
+        if not parks.empty:
+            parks.plot(ax=ax, facecolor=THEME['parks'], edgecolor='none', zorder=2)
     
     # Layer 2: Roads with hierarchy coloring
     print("Applying road hierarchy colors...")
@@ -289,22 +361,24 @@ def create_poster(city, country, point, dist, output_file):
     spaced_city = "  ".join(list(city.upper()))
 
     # --- BOTTOM TEXT ---
-    ax.text(0.5, 0.14, spaced_city, transform=ax.transAxes,
-            color=THEME['text'], ha='center', fontproperties=font_main, zorder=11)
-    
-    ax.text(0.5, 0.10, country.upper(), transform=ax.transAxes,
-            color=THEME['text'], ha='center', fontproperties=font_sub, zorder=11)
-    
-    lat, lon = point
-    coords = f"{lat:.4f}° N / {lon:.4f}° E" if lat >= 0 else f"{abs(lat):.4f}° S / {lon:.4f}° E"
-    if lon < 0:
-        coords = coords.replace("E", "W")
-    
-    ax.text(0.5, 0.07, coords, transform=ax.transAxes,
-            color=THEME['text'], alpha=0.7, ha='center', fontproperties=font_coords, zorder=11)
-    
-    ax.plot([0.4, 0.6], [0.125, 0.125], transform=ax.transAxes, 
-            color=THEME['text'], linewidth=1, zorder=11)
+    if city and country:
+        spaced_city = "  ".join(list(city.upper()))
+        ax.text(0.5, 0.14, spaced_city, transform=ax.transAxes,
+                color=THEME['text'], ha='center', fontproperties=font_main, zorder=11)
+        
+        ax.text(0.5, 0.10, country.upper(), transform=ax.transAxes,
+                color=THEME['text'], ha='center', fontproperties=font_sub, zorder=11)
+        
+        lat, lon = point
+        coords = f"{lat:.4f}° N / {lon:.4f}° E" if lat >= 0 else f"{abs(lat):.4f}° S / {lon:.4f}° E"
+        if lon < 0:
+            coords = coords.replace("E", "W")
+        
+        ax.text(0.5, 0.07, coords, transform=ax.transAxes,
+                color=THEME['text'], alpha=0.7, ha='center', fontproperties=font_coords, zorder=11)
+        
+        ax.plot([0.4, 0.6], [0.125, 0.125], transform=ax.transAxes, 
+                color=THEME['text'], linewidth=1, zorder=11)
 
     # --- ATTRIBUTION (bottom right) ---
     if FONTS:
@@ -359,14 +433,25 @@ Examples:
   python create_map_poster.py -c "London" -C "UK" -t noir -d 15000              # Thames curves
   python create_map_poster.py -c "Budapest" -C "Hungary" -t copper_patina -d 8000  # Danube split
   
+  # Coordinate-based (no text overlay)
+  python create_map_poster.py --lat 48.8584 --lon 2.2945 -d 3000 -t noir
+  
+  # Coordinate-based with city text (custom centering)
+  python create_map_poster.py -c "Paris" -C "France" --lat 48.8584 --lon 2.2945 -d 5000
+  
   # List themes
   python create_map_poster.py --list-themes
 
 Options:
-  --city, -c        City name (required)
-  --country, -C     Country name (required)
+  --city, -c        City name
+  --country, -C     Country name
+  --lat             Latitude for map center
+  --lon             Longitude for map center
   --theme, -t       Theme name (default: feature_based)
   --distance, -d    Map radius in meters (default: 29000)
+  --format, -f      Output format [png, svg] (default: png)
+  --detail, -D      Level of detail [full, medium, low] (default: full)
+  --no-pois         Remove point-based POI markers (dots)
   --list-themes     List all available themes
 
 Distance guide:
@@ -412,14 +497,20 @@ Examples:
   python create_map_poster.py --city "New York" --country "USA"
   python create_map_poster.py --city Tokyo --country Japan --theme midnight_blue
   python create_map_poster.py --city Paris --country France --theme noir --distance 15000
+  python create_map_poster.py --lat 40.7128 --lon -74.0060 --distance 5000
   python create_map_poster.py --list-themes
         """
     )
     
     parser.add_argument('--city', '-c', type=str, help='City name')
     parser.add_argument('--country', '-C', type=str, help='Country name')
+    parser.add_argument('--lat', type=float, help='Latitude for map center')
+    parser.add_argument('--lon', type=float, help='Longitude for map center')
     parser.add_argument('--theme', '-t', type=str, default='feature_based', help='Theme name (default: feature_based)')
     parser.add_argument('--distance', '-d', type=int, default=29000, help='Map radius in meters (default: 29000)')
+    parser.add_argument('--format', '-f', type=str, choices=['png', 'svg'], default='png', help='Output format (default: png)')
+    parser.add_argument('--detail', '-D', type=str, choices=['full', 'medium', 'low'], default='full', help='Level of detail/street simplification (default: full)')
+    parser.add_argument('--no-pois', action='store_true', help='Remove point-based POI markers (dots)')
     parser.add_argument('--list-themes', action='store_true', help='List all available themes')
     
     args = parser.parse_args()
@@ -435,8 +526,8 @@ Examples:
         os.sys.exit(0)
     
     # Validate required arguments
-    if not args.city or not args.country:
-        print("Error: --city and --country are required.\n")
+    if not (args.city and args.country) and not (args.lat is not None and args.lon is not None):
+        print("Error: Either --city and --country OR --lat and --lon are required.\n")
         print_examples()
         os.sys.exit(1)
     
@@ -454,11 +545,20 @@ Examples:
     # Load theme
     THEME = load_theme(args.theme)
     
-    # Get coordinates and generate poster
+    # Get coordinates and resolve location
     try:
-        coords = get_coordinates(args.city, args.country)
-        output_file = generate_output_filename(args.city, args.theme)
-        create_poster(args.city, args.country, coords, args.distance, output_file)
+        if args.lat is not None and args.lon is not None:
+            coords = (args.lat, args.lon)
+            print(f"Using provided coordinates: {args.lat}, {args.lon}")
+            city_name = args.city
+            country_name = args.country
+        else:
+            coords = get_coordinates(args.city, args.country)
+            city_name = args.city
+            country_name = args.country
+            
+        output_file = generate_output_filename(city_name, args.theme, args.format, lat=coords[0], lon=coords[1])
+        create_poster(coords, args.distance, output_file, city_name, country_name, args.detail, args.no_pois)
         
         print("\n" + "=" * 50)
         print("✓ Poster generation complete!")
